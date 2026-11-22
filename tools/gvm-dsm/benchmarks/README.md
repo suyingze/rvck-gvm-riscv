@@ -3,6 +3,35 @@
 This directory contains small guest-side benchmarks used to isolate DSM
 mechanisms from application behavior.
 
+## Private working-set migration
+
+`dsm-thread-migration.c` uses one thread and a private writable working set.
+Every page is first touched on CPU0, after which the thread can remain on
+CPU0, move to CPU1 on the same physical host, move to CPU2 on the other host,
+or repeatedly alternate between CPU0 and CPU2.  Because no second application
+thread accesses the pages, additional DSM ownership traffic isolates the
+effect of execution placement rather than true application sharing.
+
+Build and compare a 16 MiB working set:
+
+```sh
+gcc -O2 -Wall -Wextra -Werror -std=gnu11 \
+  dsm-thread-migration.c -o dsm-thread-migration
+
+./dsm-thread-migration --mode fixed --bytes 16777216
+./dsm-thread-migration --mode same-node --bytes 16777216
+./dsm-thread-migration --mode cross-node --bytes 16777216
+./dsm-thread-migration --mode pingpong --bytes 16777216 --rounds 4
+```
+
+For phase-accurate KVM DSM counters, pass `--ready-token NAME`.  The program
+prints `READY token=NAME` after CPU0 first-touch and its local steady pass,
+then waits for one input byte.  Take the before snapshot at `READY`, release
+the process with one byte, and take the after snapshot when it exits.  This
+excludes initialization and recycled-page ownership from the migration delta.
+The main causal check is whether a CPU0-to-CPU2 migration adds approximately
+one remote fetch per private page while CPU0-to-CPU1 does not.
+
 ## dsm-page-pingpong
 
 `dsm-page-pingpong.c` pins a parent and child process to two guest CPUs.  Each
