@@ -29,8 +29,8 @@ prints `READY token=NAME` after CPU0 first-touch and its local steady pass,
 then waits for one input byte.  Take the before snapshot at `READY`, release
 the process with one byte, and take the after snapshot when it exits.  This
 excludes initialization and recycled-page ownership from the migration delta.
-The main causal check is whether a CPU0-to-CPU2 migration adds approximately
-one remote fetch per private page while CPU0-to-CPU1 does not.
+The main causal check is whether CPU0-to-CPU2 page traffic grows approximately
+linearly with the private working set while CPU0-to-CPU1 does not.
 
 ## dsm-page-pingpong
 
