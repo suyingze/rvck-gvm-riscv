@@ -11,10 +11,32 @@
 #include <linux/module.h>
 #include <linux/uaccess.h>
 #include <linux/kvm_host.h>
+#include <asm/delay.h>
 #include <asm/kvm_mmu.h>
+#include <asm/kvm_vcpu_sbi.h>
+#include <asm/timex.h>
+
+#ifdef CONFIG_KVM_DSM
+#include "dsm.h"
+#endif
 
 const struct _kvm_stats_desc kvm_vm_stats_desc[] = {
 	KVM_GENERIC_VM_STATS()
+#ifdef CONFIG_KVM_DSM
+	, STATS_DESC_COUNTER(VM, dsm_pf_fast_read)
+	, STATS_DESC_COUNTER(VM, dsm_pf_fast_write)
+	, STATS_DESC_COUNTER(VM, dsm_pf_slow_read)
+	, STATS_DESC_COUNTER(VM, dsm_pf_slow_write)
+	, STATS_DESC_COUNTER(VM, dsm_pf_remote_fetch)
+	, STATS_DESC_CUMULATIVE(VM, dsm_pf_page_bytes, KVM_STATS_UNIT_BYTES,
+				KVM_STATS_BASE_POW2, 0)
+	, STATS_DESC_COUNTER(VM, dsm_owner_acquire)
+	, STATS_DESC_COUNTER(VM, dsm_invalidate_sent)
+	, STATS_DESC_COUNTER(VM, dsm_req_read)
+	, STATS_DESC_COUNTER(VM, dsm_req_write)
+	, STATS_DESC_COUNTER(VM, dsm_req_invalidate)
+	, STATS_DESC_COUNTER(VM, dsm_req_retry)
+#endif
 };
 static_assert(ARRAY_SIZE(kvm_vm_stats_desc) ==
 		sizeof(struct kvm_vm_stat) / sizeof(u64));
@@ -42,6 +64,14 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
 		return r;
 	}
 
+#ifdef CONFIG_KVM_DSM
+	r = kvm_dsm_alloc(kvm);
+	if (r) {
+		kvm_riscv_mmu_free_pgd(kvm);
+		return r;
+	}
+#endif
+
 	kvm_riscv_aia_init_vm(kvm);
 
 	kvm_riscv_guest_timer_init(kvm);
@@ -52,6 +82,10 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
 void kvm_arch_destroy_vm(struct kvm *kvm)
 {
 	kvm_destroy_vcpus(kvm);
+
+#ifdef CONFIG_KVM_DSM
+	kvm_dsm_free(kvm);
+#endif
 
 	kvm_riscv_aia_destroy_vm(kvm);
 }
@@ -191,6 +225,11 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 	case KVM_CAP_SET_GUEST_DEBUG:
 		r = 1;
 		break;
+#ifdef CONFIG_KVM_DSM
+	case KVM_CAP_RISCV_DSM:
+		r = 1;
+		break;
+#endif
 	case KVM_CAP_NR_VCPUS:
 		r = min_t(unsigned int, num_online_cpus(), KVM_MAX_VCPUS);
 		break;
@@ -224,7 +263,241 @@ int kvm_vm_ioctl_enable_cap(struct kvm *kvm, struct kvm_enable_cap *cap)
 	}
 }
 
+#ifdef CONFIG_KVM_DSM_IRQ_FORWARD
+static int kvm_riscv_dsm_ipi(struct kvm *kvm, struct kvm_dsm_riscv_ipi *params)
+{
+	int ret = 0;
+	unsigned long i;
+	unsigned long hmask = params->hart_mask;
+	unsigned long hbase = params->hart_base;
+	unsigned long hart_bit = 0;
+	struct kvm_vcpu *vcpu;
+
+	if (params->hart_base == ~0ULL)
+		hbase = -1UL;
+
+	kvm_for_each_vcpu(i, vcpu, kvm) {
+		if (hbase != -1UL) {
+			if (vcpu->vcpu_id < hbase)
+				continue;
+			hart_bit = vcpu->vcpu_id - hbase;
+			if (hart_bit >= BITS_PER_LONG)
+				continue;
+			if (!(hmask & BIT(hart_bit)))
+				continue;
+		}
+
+		ret = kvm_riscv_vcpu_set_interrupt(vcpu, IRQ_VS_SOFT);
+		if (ret < 0)
+			break;
+	}
+
+	return ret;
+}
+
+static int kvm_riscv_dsm_hsm_start(struct kvm *kvm,
+				   struct kvm_dsm_riscv_hsm *params)
+{
+	struct kvm_vcpu *target_vcpu;
+	u64 old_time_delta;
+	u64 new_time_delta;
+	u64 host_cycles;
+	u64 guest_cycles;
+	u64 source_guest_cycles;
+	u32 target_delay_cycles = 0;
+	bool timer_synced_now = false;
+	int ret = 0;
+
+	target_vcpu = kvm_get_vcpu_by_id(kvm, params->target_vcpu_id);
+	if (!target_vcpu)
+		return -EINVAL;
+
+#ifdef CONFIG_KVM_DSM
+	ret = kvm_dsm_sync_remote_gpa(kvm, params->opaque,
+				      params->source_dsm_id);
+	if (ret)
+		return ret;
+#endif
+
+	spin_lock(&target_vcpu->arch.mp_state_lock);
+
+	if (!kvm_riscv_vcpu_stopped(target_vcpu)) {
+		ret = -EALREADY;
+		goto out;
+	}
+
+	host_cycles = get_cycles64();
+	source_guest_cycles = params->guest_cycles;
+	if (params->pad) {
+		/*
+		 * Userspace samples the target counter with the source Guest
+		 * counter.  Account for time spent synchronizing the remote HSM
+		 * page before this ioctl can apply the timer offset.  A u32
+		 * subtraction deliberately handles one low-word wrap; this path
+		 * is expected to complete far inside that interval.
+		 */
+		target_delay_cycles = (u32)host_cycles - params->pad;
+		source_guest_cycles += target_delay_cycles;
+	}
+	spin_lock(&kvm->arch.dsm_timer_lock);
+	old_time_delta = kvm->arch.timer.time_delta;
+	if (!kvm->arch.dsm_timer_synced) {
+		/*
+		 * The source and target host counters have unrelated origins.
+		 * Rebase the source guest-time snapshot onto this host's counter.
+		 * Synchronize once per VM so later HSM starts cannot move time
+		 * backwards because of network-latency jitter.
+		 */
+		new_time_delta = source_guest_cycles - host_cycles;
+		WRITE_ONCE(kvm->arch.timer.time_delta, new_time_delta);
+		kvm->arch.dsm_timer_synced = true;
+		timer_synced_now = true;
+	}
+	guest_cycles = host_cycles + kvm->arch.timer.time_delta;
+	spin_unlock(&kvm->arch.dsm_timer_lock);
+
+	if (timer_synced_now)
+		pr_info("kvm-riscv-dsm: timer sync source_guest_cycles=%llu adjusted_guest_cycles=%llu target_delay_cycles=%u old_time_delta=%lld new_time_delta=%lld\n",
+			params->guest_cycles, source_guest_cycles,
+			target_delay_cycles, (s64)old_time_delta,
+			(s64)kvm->arch.timer.time_delta);
+
+	pr_info("kvm-riscv-dsm: hsm receive source=%u target=%u host_cycles=%llu guest_cycles=%llu source_guest_cycles=%llu adjusted_guest_cycles=%llu target_delay_cycles=%u time_delta=%lld synced_now=%u\n",
+		params->vcpu_id, params->target_vcpu_id, host_cycles,
+		guest_cycles, params->guest_cycles,
+		source_guest_cycles, target_delay_cycles,
+		(s64)kvm->arch.timer.time_delta, timer_synced_now);
+
+	kvm_riscv_vcpu_sbi_request_reset(target_vcpu, params->start_addr,
+					params->opaque);
+
+	__kvm_riscv_vcpu_power_on(target_vcpu);
+
+out:
+	spin_unlock(&target_vcpu->arch.mp_state_lock);
+	return ret;
+}
+
+static void kvm_riscv_dsm_clock_get(struct kvm *kvm,
+				    struct kvm_dsm_riscv_clock *params)
+{
+	u64 host_cycles = get_cycles64();
+
+	spin_lock(&kvm->arch.dsm_timer_lock);
+	params->guest_cycles = host_cycles + kvm->arch.timer.time_delta;
+	spin_unlock(&kvm->arch.dsm_timer_lock);
+	params->frequency = riscv_timebase;
+	params->target_host_cycles_low = 0;
+	params->flags = 0;
+	params->error_cycles = 0;
+	params->applied_cycles = 0;
+}
+
+static int kvm_riscv_dsm_clock_sync(struct kvm *kvm,
+				     struct kvm_dsm_riscv_clock *params)
+{
+	u64 source_guest_cycles;
+	u64 target_guest_cycles;
+	u64 max_step;
+	u64 applied_cycles = 0;
+	u64 host_cycles;
+	s64 error_cycles;
+	u32 target_delay_cycles;
+
+	if (!params->frequency || params->frequency != riscv_timebase)
+		return -EINVAL;
+
+	host_cycles = get_cycles64();
+	target_delay_cycles = (u32)host_cycles -
+		params->target_host_cycles_low;
+	source_guest_cycles = params->guest_cycles + target_delay_cycles;
+
+	spin_lock(&kvm->arch.dsm_timer_lock);
+	target_guest_cycles = host_cycles + kvm->arch.timer.time_delta;
+	error_cycles = (s64)(source_guest_cycles - target_guest_cycles);
+	/*
+	 * Never move a running Guest clock backwards.  The current two-node
+	 * deployment uses the faster host as its clock master, so normal drift
+	 * corrections are small forward steps.  Bound a single step to 10 ms to
+	 * keep a delayed or corrupt control message from causing a large jump.
+	 */
+	if (error_cycles > 0) {
+		max_step = max_t(u64, 1, riscv_timebase / 100);
+		applied_cycles = min_t(u64, error_cycles, max_step);
+		kvm->arch.timer.time_delta += applied_cycles;
+		params->flags |= KVM_DSM_RISCV_CLOCK_APPLIED;
+	} else {
+		params->flags &= ~KVM_DSM_RISCV_CLOCK_APPLIED;
+	}
+	spin_unlock(&kvm->arch.dsm_timer_lock);
+
+	params->error_cycles = error_cycles;
+	params->applied_cycles = applied_cycles;
+	if (applied_cycles)
+		kvm_make_all_cpus_request(kvm, KVM_REQ_DSM_TIMER_UPDATE);
+
+	pr_info("kvm-riscv-dsm: periodic clock sync source_guest_cycles=%llu target_guest_cycles=%llu target_delay_cycles=%u error_cycles=%lld applied_cycles=%llu\n",
+		source_guest_cycles, target_guest_cycles, target_delay_cycles,
+		error_cycles, applied_cycles);
+	return 0;
+}
+#endif
+
 int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
 {
-	return -EINVAL;
+#ifdef CONFIG_KVM_DSM
+	struct kvm *kvm = filp->private_data;
+#ifdef CONFIG_KVM_DSM_IRQ_FORWARD
+	void __user *argp = (void __user *)arg;
+#endif
+
+	if (ioctl != KVM_DSM_ENABLE && !kvm_riscv_dsm_enabled(&kvm->arch))
+		return -EINVAL;
+
+	switch (ioctl) {
+	case KVM_DSM_ENABLE:
+	case KVM_DSM_MEMCPY:
+	case KVM_DSM_MEMPIN:
+		return kvm_vm_ioctl_dsm(kvm, ioctl, arg);
+#ifdef CONFIG_KVM_DSM_IRQ_FORWARD
+	case KVM_DSM_IPI: {
+		struct kvm_dsm_riscv_ipi params;
+
+		if (copy_from_user(&params, argp, sizeof(params)))
+			return -EFAULT;
+		return kvm_riscv_dsm_ipi(kvm, &params);
+	}
+	case KVM_DSM_HSM_START: {
+		struct kvm_dsm_riscv_hsm params;
+
+		if (copy_from_user(&params, argp, sizeof(params)))
+			return -EFAULT;
+		return kvm_riscv_dsm_hsm_start(kvm, &params);
+	}
+	case KVM_DSM_CLOCK_GET: {
+		struct kvm_dsm_riscv_clock params = {};
+
+		kvm_riscv_dsm_clock_get(kvm, &params);
+		if (copy_to_user(argp, &params, sizeof(params)))
+			return -EFAULT;
+		return 0;
+	}
+	case KVM_DSM_CLOCK_SYNC: {
+		struct kvm_dsm_riscv_clock params;
+		int ret;
+
+		if (copy_from_user(&params, argp, sizeof(params)))
+			return -EFAULT;
+		ret = kvm_riscv_dsm_clock_sync(kvm, &params);
+		if (ret)
+			return ret;
+		if (copy_to_user(argp, &params, sizeof(params)))
+			return -EFAULT;
+		return 0;
+	}
+#endif
+	}
+#endif
+
+	return -ENOTTY;
 }
